@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleExecutable</key><string>PhoneDisk</string>
+<key>CFBundleIdentifier</key><string>local.phonebackup.iphonex</string>
+<key>CFBundleDisplayName</key><string>iPhone X 备份盘</string>
+<key>CFBundleName</key><string>iPhone X 备份盘</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>CFBundleIconFile</key><string>PhoneDisk.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSRemovableVolumesUsageDescription</key><string>创建和检查微信、QQ 的备份目录。</string>
+<key>NSNetworkVolumesUsageDescription</key><string>访问 Mac 本机的临时卷，将 USB 连接的 iPhone X 挂载为备份盘。</string>
+</dict>
+</plist>
