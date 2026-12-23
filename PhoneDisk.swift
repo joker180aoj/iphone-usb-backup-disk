@@ -73,9 +73,16 @@ enum DiskCommand: String { case list, check, speed, mount }
     @Published var scanNote = ""
     @Published var lastScan: Date?
     var canStart: Bool { !active && selected != nil }
-    var needsConfirmation: Bool { devices.count > 1 }
+    func canLaunch(_ mode: DiskCommand, confirmedID: String? = nil) -> Bool {
+        guard !active else { return false }
+        if mode == .list { return true }
+        guard let selected, selected.allowed else { return false }
+        return mode == .check || selected.id == confirmedID
+    }
     func select(_ phone: PhoneChoice) {
-        guard !active, let target = devices.first(where: { $0.id == phone.id && $0.allowed }) else { return }
+        guard !active, let target = devices.first(where: { $0.id == phone.id && $0.allowed }) else {
+            return
+        }
         selected = target
         hadSelection = true
         speedResult = nil
@@ -125,7 +132,7 @@ enum DiskCommand: String { case list, check, speed, mount }
         case "devices":
             if devices.isEmpty { return "未检测到 USB 设备" }
             if selected != nil { return "请核对备份目标" }
-            return devices.contains(where: { $0.allowed }) ? "请选择备份目标" : "没有可选的 iPhone X"
+            return devices.contains(where: { $0.allowed }) ? "请选择备份目标" : "没有可选的 iPhone"
         case "changed": return "请重新选择设备"
         case "error": return "操作未完成"
         case "warning", "low": return "请先停止备份"
@@ -145,12 +152,12 @@ enum DiskCommand: String { case list, check, speed, mount }
                 if phone.serial.isEmpty { return os + "未读到序列号，请在访达中核对设备 ID 的最后六位。确认目标后点「检查连接」。" }
                 return os + "请在「设置 → 通用 → 关于本机」中核对序列号后四位。确认目标后点「检查连接」。"
             }
-            if devices.isEmpty { return "用 Lightning 数据线连接并解锁 iPhone X，在访达和手机上确认信任，再点「刷新设备」。" }
+            if devices.isEmpty { return "用 Lightning 或 USB-C 数据线连接并解锁 iPhone。在访达和手机上确认信任，再点「刷新设备」。" }
             if !devices.contains(where: { $0.allowed }) {
                 return devices.count == 1
                     ? devices[0].description + "。请检查后刷新设备。" : "请在设备菜单查看原因，确认已解锁并信任这台 Mac，再刷新设备。"
             }
-            return "请在上方菜单选择 iPhone X。可在「设置 → 通用 → 关于本机」中核对序列号后四位。"
+            return "请在上方菜单选择 iPhone。可在「设置 → 通用 → 关于本机」中核对序列号后四位。"
         }
         if state == "ready" {
             if let s = space {
@@ -160,8 +167,8 @@ enum DiskCommand: String { case list, check, speed, mount }
         }
         return message
     }
-    func launch(_ mode: DiskCommand) {
-        guard !active else { return }
+    func launch(_ mode: DiskCommand, confirmedID: String? = nil) {
+        guard canLaunch(mode, confirmedID: confirmedID) else { return }
         var arguments = [mode.rawValue]
         if mode != .list {
             guard let selected, selected.allowed else { return }
@@ -190,7 +197,7 @@ enum DiskCommand: String { case list, check, speed, mount }
         active = true
         ready = false
         ejecting = false
-        message = mode == .list ? "正在查找 USB 设备…" : "正在核对所选 iPhone X…"
+        message = mode == .list ? "正在查找 USB 设备…" : "正在核对所选 iPhone…"
         clearSizes()
         if mode == .speed { speedResult = nil }
         do { try job.run() } catch {
@@ -202,7 +209,7 @@ enum DiskCommand: String { case list, check, speed, mount }
             return
         }
         activity = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .userInitiated], reason: "iPhone X 备份盘正在传输数据")
+            options: [.idleSystemSleepDisabled, .userInitiated], reason: "iPhone USB 备份盘正在传输数据")
         Task {
             do {
                 for try await line in output.fileHandleForReading.bytes.lines {
@@ -421,8 +428,10 @@ struct CapacityPanel: View {
             }.font(.system(size: 12))
             VStack(spacing: 11) {
                 SpaceMeter(
-                    title: "iPhone X", total: model.space?.phoneTotal, free: model.space?.phoneFree, tint: .blue)
-                SpaceMeter(title: "备份盘", total: model.space?.diskTotal, free: model.space?.diskFree, tint: .teal)
+                    title: "iPhone", total: model.space?.phoneTotal, free: model.space?.phoneFree, tint: .blue
+                )
+                SpaceMeter(
+                    title: "备份盘", total: model.space?.diskTotal, free: model.space?.diskFree, tint: .teal)
                 Divider()
                 HStack(spacing: 6) {
                     Image(systemName: "internaldrive").foregroundStyle(.secondary)
@@ -431,8 +440,10 @@ struct CapacityPanel: View {
                     if model.image?.estimated == true {
                         Text("估算").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(amount(model.image?.bytes)).monospacedDigit().font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(model.image == nil ? .secondary : .primary)
+                    Text(amount(model.image?.bytes)).monospacedDigit().font(
+                        .system(size: 14, weight: .semibold)
+                    )
+                    .foregroundStyle(model.image == nil ? .secondary : .primary)
                 }
             }.padding(.vertical, 13).padding(.horizontal, 15)
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
@@ -445,14 +456,12 @@ struct Home: View {
     @State private var guide = false
     @State private var confirming = false
     @State private var pending = DiskCommand.mount
+    @State private var pendingTarget: PhoneChoice?
     private func write(_ command: DiskCommand) {
         guard model.canStart else { return }
-        if model.needsConfirmation {
-            pending = command
-            confirming = true
-        } else {
-            model.launch(command)
-        }
+        pending = command
+        pendingTarget = model.selected
+        confirming = true
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -460,8 +469,8 @@ struct Home: View {
                 Image(nsImage: NSApplication.shared.applicationIconImage)
                     .resizable().interpolation(.high).frame(width: 61, height: 61)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("iPhone X 备份盘").font(.system(size: 24, weight: .semibold))
-                    Text("微信与 QQ 的独立备份目录").font(.system(size: 13)).foregroundStyle(.secondary)
+                    Text("iPhone USB 备份盘").font(.system(size: 24, weight: .semibold))
+                    Text("把闲置 iPhone 挂载为 Mac 的备份盘").font(.system(size: 13)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button {
@@ -473,13 +482,13 @@ struct Home: View {
                 .popover(isPresented: $guide, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 13) {
                         Text("如何备份").font(.title3.bold())
-                        Text("1. 连接并信任 iPhone X，点「刷新设备」。有多台时请按名称、型号和尾号选择。先点「检查连接」只读确认 iOS 版本和文件服务，再点「测速」验证写入。")
-                        Text("2. 点「挂载备份盘」。首次会在手机的 Media/MacChatBackupX 中创建未另加密的 APFS 稀疏映像，并重新挂载验证。请保管好手机并设置锁屏密码。")
+                        Text("1. 用数据线连接 iPhone，解锁并信任 Mac，点「刷新设备」。核对名称、型号和尾号，点「检查连接」做只读检查。确认目标后，可点「测速」验证写入。")
+                        Text("2. 点「挂载备份盘」。确认后会用临时文件检查兼容性。首次将在手机媒体区创建 APFS 映像并重新挂载验证。映像未另加密，请设置锁屏密码。")
                         Text("3. 在聊天软件的备份目录选择窗口按 ⇧⌘G，粘贴对应路径并确认。仅选择备份位置，请勿迁移日常聊天数据库。")
                         Text("4. 先备份一个小会话。安全弹出再挂载，检查聊天软件能否识别和恢复。保留原始聊天记录及另一份副本。")
                         Text("5. 备份期间保持 USB 连接。等微信或 QQ 完成写入，再点「安全弹出」。看到已弹出的提示后才能拔线。")
                         Divider()
-                        Text("适配目标为 iPhone X 和 iOS 16.x，尚待真机验证。请避免合盖或强制退出。若掉线，请保留原记录，重连后检查备份。")
+                        Text("实验版。机型识别通过后，还需验证当前 iOS 的文件服务。备份期间请勿合盖或强制退出。")
                             .foregroundStyle(.secondary)
                     }.font(.system(size: 13)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                         .padding(21).frame(width: 385)
@@ -523,7 +532,7 @@ struct Home: View {
                         .controlSize(.large).buttonStyle(.borderedProminent).disabled(!model.canEject)
                 } else {
                     Button("检查连接") { model.launch(.check) }.controlSize(.large).disabled(!model.canStart)
-                        .help("只读检查 iPhone X 的系统版本和文件服务，不写入备份")
+                        .help("只读检查 iPhone 的系统版本和文件服务，不写入备份")
                     Button("测速") { write(.speed) }.controlSize(.large).disabled(!model.canStart)
                     Button("挂载备份盘") { write(.mount) }.controlSize(.large)
                         .buttonStyle(.borderedProminent).disabled(!model.canStart)
@@ -551,7 +560,8 @@ struct Home: View {
                 Spacer(minLength: 0)
             }.padding(14).frame(maxWidth: .infinity, minHeight: 89, alignment: .leading)
                 .background(
-                    (model.problem ? Color.orange : model.ready ? Color.green : Color.accentColor).opacity(0.075),
+                    (model.problem ? Color.orange : model.ready ? Color.green : Color.accentColor).opacity(
+                        0.075),
                     in: RoundedRectangle(cornerRadius: 14))
             CapacityPanel(model: model)
             VStack(alignment: .leading, spacing: 9) {
@@ -565,16 +575,20 @@ struct Home: View {
                         title: "微信", name: "WeChat", symbol: "bubble.left.and.bubble.right.fill", color: .green,
                         model: model)
                     Divider().padding(.leading, 58)
-                    FolderRow(title: "QQ", name: "QQ", symbol: "ellipses.bubble.fill", color: .blue, model: model)
-                }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+                    FolderRow(
+                        title: "QQ", name: "QQ", symbol: "ellipses.bubble.fill", color: .blue, model: model)
+                }.background(
+                    Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
             }
             HStack(spacing: 8) {
                 Image(systemName: "speedometer").foregroundStyle(.secondary)
                 if let r = model.speedResult, let w = r.write, let read = r.read, let delay = r.delay {
                     Text("上次测速").fontWeight(.medium)
                     Spacer()
-                    Text(String(format: "写入 %.1f MB/s   ·   读取 %.1f MB/s   ·   4 KiB 写入 %.2f ms", w, read, delay))
-                        .monospacedDigit().foregroundStyle(.secondary)
+                    Text(
+                        String(format: "写入 %.1f MB/s   ·   读取 %.1f MB/s   ·   4 KiB 写入 %.2f ms", w, read, delay)
+                    )
+                    .monospacedDigit().foregroundStyle(.secondary)
                 } else {
                     Text("USB 测速").fontWeight(.medium)
                     Spacer()
@@ -590,13 +604,15 @@ struct Home: View {
             .background(Color(nsColor: .windowBackgroundColor))
             .background(WindowGuard(active: model.active))
             .onAppear { if model.state == "idle" { model.launch(.list) } }
-            .alert("确认写入这台 iPhone X？", isPresented: $confirming) {
+            .alert("确认写入这台 iPhone？", isPresented: $confirming) {
                 Button("取消", role: .cancel) {}
-                Button(pending == .speed ? "确认测速" : "确认挂载") { model.launch(pending) }
+                Button(pending == .speed ? "确认测速" : "确认挂载") {
+                    model.launch(pending, confirmedID: pendingTarget?.id)
+                }
             } message: {
                 Text(
-                    (model.selected?.description ?? "") + "\n\n"
-                        + (pending == .speed ? "将在这台手机上临时写入 32 MiB 测速数据。" : "将在这台手机上创建或打开备份映像，并写入验证文件。"))
+                    (pendingTarget?.description ?? "") + "\n\n将先用临时文件检查读写兼容性。"
+                        + (pending == .speed ? "通过后会临时写入 32 MiB 测速数据。" : "通过后会创建或打开备份映像，并写入验证文件。"))
             }
     }
 }
@@ -604,6 +620,8 @@ struct WindowGuard: NSViewRepresentable {
     let active: Bool
     func makeNSView(context: Context) -> NSView { NSView() }
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { nsView.window?.standardWindowButton(.closeButton)?.isEnabled = !active }
+        DispatchQueue.main.async {
+            nsView.window?.standardWindowButton(.closeButton)?.isEnabled = !active
+        }
     }
 }

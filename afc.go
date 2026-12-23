@@ -44,17 +44,26 @@ const (
 )
 
 type conduit struct {
-	version      string
-	mu           sync.Mutex
-	c            net.Conn
-	id           uint64
-	failed       atomic.Bool
-	ioError      atomic.Bool
-	bytesWritten atomic.Uint64
-	bytesRead    atomic.Uint64
+	model, version string
+	transferLimit  int // Set during the exclusive file test, before either client starts.
+	mu             sync.Mutex
+	c              net.Conn
+	id             uint64
+	failed         atomic.Bool
+	ioError        atomic.Bool
+	bytesWritten   atomic.Uint64
+	bytesRead      atomic.Uint64
 }
 
 var le = binary.LittleEndian
+var errTooLarge = errors.New("手机文件服务限制单次传输大小")
+
+func (a *conduit) limit() int {
+	if a.transferLimit > 0 {
+		return a.transferLimit
+	}
+	return chunkSize
+}
 
 func nums(values ...uint64) []byte {
 	b := make([]byte, 0, 8*len(values))
@@ -80,6 +89,8 @@ func statusError(v uint64) error {
 		return syscall.ENOTCONN
 	case 12:
 		return syscall.ETIMEDOUT
+	case 13:
+		return errTooLarge
 	case 14:
 		return io.EOF
 	case 15:
@@ -138,7 +149,7 @@ func (a *conduit) call(op uint64, args, data []byte) ([]byte, error) {
 			return nil, a.fatal(io.ErrUnexpectedEOF)
 		}
 		if err := statusError(le.Uint64(res)); err != nil {
-			if op == opWrite || op == opResize || op == opClose || errors.Is(err, syscall.ENOSPC) {
+			if op == opResize || op == opClose || errors.Is(err, syscall.ENOSPC) {
 				a.ioError.Store(true)
 			}
 			if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ETIMEDOUT) {
@@ -228,12 +239,13 @@ func (a *conduit) read(fd uint64, p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	b, e := a.call(opRead, nums(fd, uint64(min(len(p), chunkSize))), nil)
+	requested := min(len(p), a.limit())
+	b, e := a.call(opRead, nums(fd, uint64(requested)), nil)
 	if e != nil {
 		return 0, e
 	}
-	if len(b) > len(p) {
-		return 0, syscall.EIO
+	if len(b) > requested {
+		return 0, a.fatal(errors.New("手机返回的数据超过请求长度"))
 	}
 	if len(b) == 0 {
 		return 0, io.EOF
@@ -244,8 +256,9 @@ func (a *conduit) read(fd uint64, p []byte) (int, error) {
 func (a *conduit) write(fd uint64, p []byte) (int, error) {
 	n := 0
 	for n < len(p) {
-		end := min(n+chunkSize, len(p))
+		end := min(n+a.limit(), len(p))
 		if _, e := a.call(opWrite, nums(fd), p[n:end]); e != nil {
+			a.ioError.Store(true)
 			return n, e
 		}
 		n = end
@@ -269,6 +282,9 @@ func (a *conduit) hold() (func(), error) {
 	}
 	if e = a.simple(opLock, nums(fd, 6)); e != nil {
 		_ = a.closeFile(fd)
+		if errors.Is(e, syscall.ENOTSUP) {
+			return nil, errors.New("手机文件服务不支持独占锁。为保护备份，已停止。")
+		}
 		return nil, fmt.Errorf("手机未能锁定备份盘。请在其他 Mac 弹出此盘后重试 (%w)", e)
 	}
 	return func() { _ = a.simple(opLock, nums(fd, 12)); _ = a.closeFile(fd) }, nil

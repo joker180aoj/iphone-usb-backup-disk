@@ -12,7 +12,7 @@ import Foundation
         let b =
             #"{"id":"second","name":"同名手机","model":"iPhone X (iPhone10,3)","version":"16.7.16","serial":"1001","tail":"BBB234","reason":""}"#
         let other =
-            #"{"id":"third","name":"其他手机","model":"iPhone11,2","version":"16.6","serial":"1002","tail":"CCC345","reason":"仅支持 iPhone X"}"#
+            #"{"id":"third","name":"其他手机","model":"iPad13,1","version":"16.6","serial":"1002","tail":"CCC345","reason":"无法确认为 iPhone"}"#
         func list(_ entries: [String]) throws {
             model.receive(
                 try result(#"{"kind":"devices","text":"","devices":[\#(entries.joined(separator: ","))]}"#))
@@ -25,7 +25,8 @@ import Foundation
         precondition(!model.canStart)
         try list([a, b])
         precondition(
-            !model.canStart && model.needsConfirmation && model.devices[0].shortIDs != model.devices[1].shortIDs)
+            !model.canStart && !model.canLaunch(.mount)
+                && model.devices[0].shortIDs != model.devices[1].shortIDs)
         model.select(model.devices[1])
         precondition(model.selected?.id == "second" && model.canStart)
         model.active = true
@@ -50,6 +51,20 @@ import Foundation
         let fresh = DiskModel()
         fresh.receive(try result(#"{"kind":"devices","text":"","devices":[\#(a)]}"#))
         precondition(fresh.canStart && fresh.selected?.id == "first")
+        precondition(fresh.canLaunch(.check) && !fresh.canLaunch(.mount) && !fresh.canLaunch(.speed))
+        precondition(
+            fresh.canLaunch(.mount, confirmedID: "first")
+                && !fresh.canLaunch(.speed, confirmedID: "second"))
+        let modern =
+            #"{"id":"new","name":"同名手机","model":"iPhone 15 Pro (iPhone16,1)","version":"18.2","serial":"","tail":"AAA111","reason":""}"#
+        try list([a, modern])
+        precondition(!model.canStart)
+        model.select(model.devices[1])
+        precondition(model.selected?.identifier == "设备 ID …AAA111")
+        precondition(model.canLaunch(.check) && model.canLaunch(.speed, confirmedID: "new"))
+        precondition(!model.canLaunch(.mount, confirmedID: "first"))
+        model.select(model.devices[0])
+        precondition(!model.canLaunch(.mount, confirmedID: "new"))
         print("PASS Swift device selection, event decoding, capacity, disconnect and eject state")
     }
 }

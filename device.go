@@ -12,8 +12,6 @@ import (
 	"github.com/danielpaulus/go-ios/ios"
 )
 
-func isX(product string) bool { return product == "iPhone10,3" || product == "iPhone10,6" }
-
 // Only masked identifiers leave the helper. The visible name is never used
 // to select the target of an operation.
 type choice struct {
@@ -26,7 +24,7 @@ type choice struct {
 	Reason  string `json:"reason"`
 }
 
-type identity struct{ product, name, version, serial, udid string }
+type identity struct{ product, class, name, version, serial, udid string }
 
 func inspectUSB(d ios.DeviceEntry) (identity, error) {
 	lock, err := ios.ConnectLockdownWithSession(d)
@@ -44,8 +42,9 @@ func inspectUSB(d ios.DeviceEntry) (identity, error) {
 		return s
 	}
 	return identity{
-		product: value("ProductType"), name: value("DeviceName"), version: value("ProductVersion"),
-		serial: value("SerialNumber"), udid: value("UniqueDeviceID"),
+		product: value("ProductType"), class: value("DeviceClass"), udid: value("UniqueDeviceID"),
+		name: value("DeviceName"), version: value("ProductVersion"),
+		serial: value("SerialNumber"),
 	}, nil
 }
 
@@ -68,14 +67,14 @@ func displayName(s string) string {
 	}
 	return string(name)
 }
-func validVersion(s string) bool {
-	return s != "" && len(s) <= 20 && strings.Trim(s, "0123456789.") == ""
-}
-func deviceLabel(version string) string {
-	if !validVersion(version) {
-		return "iPhone X（未读到 iOS 版本）"
+func deviceLabel(model, version string) string {
+	if model == "" {
+		model = "iPhone"
 	}
-	return "iPhone X · iOS " + version
+	if !iosVersion.MatchString(version) {
+		return model + "（未读到 iOS 版本）"
+	}
+	return model + " · iOS " + version
 }
 
 // A selection is bound to the full set of USB connections. Reordering the
@@ -97,7 +96,7 @@ func usbDevices(all []ios.DeviceEntry) []usbDevice {
 	}
 	slices.Sort(roster)
 	for i, v := range result {
-		result[i].id = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%d", roster, v.entry.DeviceID))))
+		result[i].id = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%d/%s", roster, v.entry.DeviceID, v.entry.Properties.SerialNumber))))
 	}
 	return result
 }
@@ -112,45 +111,53 @@ func listUSB() ([]usbDevice, error) {
 type inspector func(ios.DeviceEntry) (identity, error)
 
 func (d usbDevice) describe(inspect inspector) choice {
-	udid := d.entry.Properties.SerialNumber
+	udid := normalizedID(d.entry.Properties.SerialNumber)
 	c := choice{ID: d.id, Model: "Apple 设备", Tail: suffix(udid, 6)}
+	if udid == "" || d.entry.DeviceID <= 0 {
+		c.Reason = "无法核对设备标识"
+		return c
+	}
 	info, err := inspect(d.entry)
 	if err != nil || info.product == "" {
 		c.Reason = "请解锁并信任 Mac"
 		return c
 	}
 	c.Name = displayName(info.name)
-	c.Model = displayName(info.product)
+	model, ok := phoneModel(info.product, info.class)
+	c.Model = model
 	c.Serial = suffix(info.serial, 4)
-	if validVersion(info.version) {
+	if iosVersion.MatchString(info.version) {
 		c.Version = info.version
 	}
 	switch {
-	case !isX(info.product):
-		c.Reason = "仅支持 iPhone X"
-	case c.Tail == "" || !strings.EqualFold(udid, info.udid):
+	case !ok:
+		c.Reason = "无法确认为 iPhone"
+	case udid != normalizedID(info.udid):
 		c.Reason = "无法核对设备标识"
 	default:
-		c.Model = "iPhone X (" + info.product + ")"
+		// Bind the confirmation to the inspected phone, including its full
+		// serial (when available), even if two visible suffixes coincide.
+		c.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q", []string{d.id, info.product, info.serial, c.Name, c.Version}))))
 	}
 	return c
 }
+
 func choices(devices []usbDevice, inspect inspector) []choice {
-	out := make([]choice, 0, len(devices))
-	seen := make(map[string]int)
-	for _, d := range devices {
-		item := d.describe(inspect)
-		if item.Reason == "" {
-			// Two indistinguishable suffix pairs require a physical choice.
-			k := item.Serial + "/" + item.Tail
-			if i, exists := seen[k]; exists {
-				item.Reason = "尾号相同，请只接目标手机"
-				out[i].Reason = item.Reason
-			} else {
-				seen[k] = len(out)
+	out := make([]choice, len(devices))
+	for i, d := range devices {
+		out[i] = d.describe(inspect)
+	}
+	for i, d := range devices {
+		for j, prev := range devices[:i] {
+			a, b := &out[i], &out[j]
+			if d.entry.DeviceID == prev.entry.DeviceID || (a.Tail != "" && normalizedID(d.entry.Properties.SerialNumber) == normalizedID(prev.entry.Properties.SerialNumber)) {
+				a.Reason = "连接标识重复，请重新插拔"
+				b.Reason = a.Reason
+			} else if a.Tail != "" && a.Tail == b.Tail && (a.Serial == "" || b.Serial == "" || a.Serial == b.Serial) {
+				a.Reason = "尾号相同，请只接目标手机"
+				b.Reason = a.Reason
 			}
 		}
-		out = append(out, item)
 	}
 	return out
 }
@@ -165,34 +172,42 @@ func selectedUSB(devices []usbDevice, id string) (usbDevice, error) {
 	}
 	return usbDevice{}, errChanged
 }
+
+// Reinspect all phones, including formerly locked devices, before opening
+// the chosen service. An old confirmation cannot bypass a new ambiguity.
+func confirmedUSB(devices []usbDevice, id string, inspect inspector) (usbDevice, choice, error) {
+	for i, info := range choices(devices, inspect) {
+		if info.ID == id && info.Reason == "" {
+			return devices[i], info, nil
+		}
+	}
+	return usbDevice{}, choice{}, errChanged
+}
+
 func connectUSB(devices []usbDevice, id string) (*conduit, error) {
-	d, err := selectedUSB(devices, id)
+	d, info, err := confirmedUSB(devices, id, inspectUSB)
 	if err != nil {
 		return nil, err
 	}
-	info := d.describe(inspectUSB)
-	if info.Reason != "" {
-		return nil, fmt.Errorf("目标设备不可用。%s，请刷新设备后重试。", info.Reason)
-	}
 	ch, err := ios.ConnectToService(d.entry, "com.apple.afc")
 	if err != nil {
-		return nil, fmt.Errorf("已识别 %s，文件服务未连接。请解锁手机，确认信任后重新连接。", deviceLabel(info.Version))
+		return nil, fmt.Errorf("已识别 %s，文件服务未连接。请解锁手机，确认信任后重新连接。", deviceLabel(info.Model, info.Version))
 	}
 	// Pin the live AFC channel to the chosen USB connection. No reconnect or fallback.
 	after, err := listUSB()
 	if err == nil {
-		_, err = selectedUSB(after, id)
+		_, err = selectedUSB(after, d.id)
 	}
 	if err != nil {
 		_ = ch.Close()
 		return nil, err
 	}
-	return &conduit{c: ch.Conn(), version: info.Version}, nil
+	return &conduit{c: ch.Conn(), model: info.Model, version: info.Version}, nil
 }
 
 // Only reads AFC device info, before creating any directory, lock or test file.
 func probeConnection(a *conduit) (string, error) {
-	label := deviceLabel(a.version)
+	label := deviceLabel(a.model, a.version)
 	_, free, err := a.capacity()
 	if err != nil {
 		return "", fmt.Errorf("%s。未能读取手机容量，请解锁后重试。", label)

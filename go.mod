@@ -1,4 +1,4 @@
-module local/phonevolume
+module github.com/joker180aoj/iphone-usb-backup-disk
 
 go 1.27.0
 

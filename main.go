@@ -120,7 +120,7 @@ func speed(a *conduit) (result event, err error) {
 	if e != nil {
 		return result, e
 	}
-	result = event{Kind: "speed", Text: "32 MiB 读回校验通过", Write: float64(nbytes) / 1e6 / t, Read: float64(nbytes) / 1e6 / rt, Delay: latency}
+	result = event{Kind: "speed", Text: fmt.Sprintf("文件兼容性检查通过，32 MiB 读回一致。传输块上限 %d KiB。", a.limit()>>10), Write: float64(nbytes) / 1e6 / t, Read: float64(nbytes) / 1e6 / rt, Delay: latency}
 	return result, nil
 }
 func mountLoop(a *conduit, commands <-chan string, signals <-chan os.Signal) error {
@@ -240,7 +240,7 @@ func validCommand(args []string) bool {
 }
 func run(args []string) error {
 	if !validCommand(args) {
-		return errors.New("请从 iPhone X 备份盘 App 选择目标设备后启动。")
+		return errors.New("请从 iPhone USB 备份盘 App 选择目标设备后启动。")
 	}
 	mode := args[0]
 	golog.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -253,7 +253,7 @@ func run(args []string) error {
 	if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
 		return errors.New("已有备份盘任务正在运行，请等待当前操作完成或先弹出备份盘。")
 	}
-	progress("正在通过 USB 查找 iPhone X…")
+	progress("正在通过 USB 查找 iPhone…")
 	type reply struct {
 		a       *conduit
 		options []choice
@@ -296,7 +296,14 @@ func run(args []string) error {
 		tell("checked", msg)
 		return nil
 	}
-	progress(deviceLabel(a.version) + "。正在检查可用空间与写入权限…")
+	progress(deviceLabel(a.model, a.version) + "。正在检查可用空间与写入权限…")
+	_, free, e := a.capacity()
+	if e != nil {
+		return errors.New("无法确认手机可用容量，请解锁后重试。")
+	}
+	if free < 512<<20 {
+		return errors.New("手机可用空间不足 512 MiB，已停止。")
+	}
 	if e = a.ensureRoot(); e != nil {
 		return fmt.Errorf("手机文件服务未允许创建或访问专用目录，未挂载 (%w)", e)
 	}
@@ -305,6 +312,11 @@ func run(args []string) error {
 		return e
 	}
 	defer unlock()
+	progress("正在用临时文件验证定位写入、调整大小、改名与读回…")
+	if e = a.testStorage(); e != nil {
+		return fmt.Errorf("%s 的文件兼容性检查失败，未打开备份映像。%w", deviceLabel(a.model, a.version), e)
+	}
+	progress(fmt.Sprintf("文件兼容性检查通过，单次传输上限 %d KiB。", a.limit()>>10))
 	if mode == "speed" {
 		r, e := speed(a)
 		if e != nil {

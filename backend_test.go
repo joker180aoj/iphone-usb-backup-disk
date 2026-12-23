@@ -19,7 +19,14 @@ import (
 	"time"
 )
 
+type profile struct {
+	writeLimit, readLimit, shortRead int
+	reject                           uint64
+	corrupt, oversize                bool
+}
+
 type sim struct {
+	profile
 	root *os.Root
 	fds  map[uint64]*os.File
 	next uint64
@@ -27,6 +34,15 @@ type sim struct {
 
 func (m *sim) exec(op uint64, args, payload []byte) (uint64, []byte, error) {
 	arg := func(i int) uint64 { return le.Uint64(args[8*i:]) }
+	if op == m.reject {
+		return 1, nil, syscall.ENOTSUP
+	}
+	if op == opWrite && m.writeLimit > 0 && len(payload) > m.writeLimit {
+		return 1, nil, errTooLarge
+	}
+	if op == opRead && m.readLimit > 0 && arg(1) > uint64(m.readLimit) {
+		return 1, nil, errTooLarge
+	}
 	name := func(b []byte) string { return strings.TrimSuffix(strings.TrimPrefix(string(b), "/"), "\x00") }
 	if op != 11 && op != 15 && op != 16 && op != 17 && op != 20 && op != 21 && op != 27 {
 		if len(args) == 0 || args[len(args)-1] != 0 {
@@ -79,10 +95,20 @@ func (m *sim) exec(op uint64, args, payload []byte) (uint64, []byte, error) {
 		m.fds[m.next] = f
 		return 14, nums(m.next), nil
 	case 15:
-		b := make([]byte, arg(1))
+		nbytes := int(arg(1))
+		if m.shortRead > 0 {
+			nbytes = min(nbytes, m.shortRead)
+		}
+		if m.oversize {
+			return 2, make([]byte, nbytes+1), nil
+		}
+		b := make([]byte, nbytes)
 		n, e := m.fds[arg(0)].Read(b)
 		if e == io.EOF {
 			e = nil
+		}
+		if n > 0 && m.corrupt {
+			b[0] ^= 1
 		}
 		return 2, b[:n], e
 	case 16:
@@ -106,6 +132,9 @@ func (m *sim) exec(op uint64, args, payload []byte) (uint64, []byte, error) {
 	return 1, nil, syscall.ENOTSUP
 }
 func emulate(t *testing.T, dir string) *conduit {
+	return emulateProfile(t, dir, profile{})
+}
+func emulateProfile(t *testing.T, dir string, config profile) *conduit {
 	root, e := os.OpenRoot(dir)
 	if e != nil {
 		t.Fatal(e)
@@ -117,7 +146,7 @@ func emulate(t *testing.T, dir string) *conduit {
 		defer server.Close()
 		defer root.Close()
 		delay, _ := time.ParseDuration(os.Getenv("TEST_LINK_LATENCY"))
-		device := sim{root: root, fds: map[uint64]*os.File{}}
+		device := sim{profile: config, root: root, fds: map[uint64]*os.File{}}
 		defer func() {
 			for _, f := range device.fds {
 				f.Close()
@@ -141,6 +170,8 @@ func emulate(t *testing.T, dir string) *conduit {
 			if e != nil {
 				code := uint64(4)
 				switch {
+				case errors.Is(e, errTooLarge):
+					code = 13
 				case errors.Is(e, os.ErrNotExist):
 					code = 8
 				case errors.Is(e, os.ErrExist):
@@ -177,9 +208,6 @@ func emulate(t *testing.T, dir string) *conduit {
 	return &conduit{c: client}
 }
 func TestSafety(t *testing.T) {
-	if !isX("iPhone10,3") || !isX("iPhone10,6") || isX("iPhone10,5") || isX("iPhone14,4") {
-		t.Fatal("wrong device selected")
-	}
 	if _, err := imageSize(64*gib, 3*gib); err == nil {
 		t.Fatal("low space accepted")
 	}
@@ -259,7 +287,7 @@ func TestVolume(t *testing.T) {
 	rand.Read(data)
 	for i := 0; i < 2; i++ {
 		func() {
-			a := emulate(t, base)
+			a := emulateProfile(t, base, profile{writeLimit: 64 << 10, readLimit: 64 << 10})
 			if e := a.ensureRoot(); e != nil {
 				t.Fatal(e)
 			}
@@ -268,6 +296,9 @@ func TestVolume(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer unlock()
+			if e = a.testStorage(); e != nil || a.limit() != 64<<10 {
+				t.Fatal("limited transfer preflight", a.limit(), e)
+			}
 			v := &session{store: &storage{a: a}}
 			defer func() {
 				if e := v.close(); e != nil {

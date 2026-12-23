@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-APP="${1:-$PWD/iPhone X 备份盘.app}"
+APP="${1:-$PWD/iPhone USB 备份盘.app}"
 TMPBUILD="$(mktemp -d)"
 trap 'rm -rf "$TMPBUILD"' EXIT
 CONT="$APP/Contents"
